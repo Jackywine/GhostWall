@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""GhostWall · 鬼打墙 — TUI 环境变量幽灵端口侦测器"""
+
+import subprocess, os, re, curses, time
+
+def run(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+def find_shells():
+    out = run("ps aux | grep -E '/[z]sh|/[b]ash' | awk '{print $2,$11}'")
+    shells = []
+    for line in out.split('\n'):
+        if not line: continue
+        parts = line.split()
+        shells.append({'pid': parts[0], 'name': os.path.basename(parts[1])})
+    return shells
+
+def get_env(pid):
+    raw = run(f"ps eww -p {pid} 2>/dev/null")
+    envs = {}
+    for part in raw.split():
+        if '=' in part:
+            k, _, v = part.partition('=')
+            envs[k] = v
+    return envs
+
+def extract_port(val):
+    m = re.search(r':(\d{3,5})(?:/|$)', val)
+    return m.group(1) if m else None
+
+def check_port(port):
+    return bool(run(f"lsof -i :{port} 2>/dev/null"))
+
+def label(shell):
+    envs = get_env(shell['pid'])
+    parent = envs.get('TERM_PROGRAM', '')
+    if 'iTerm' in parent: return 'iTerm'
+    if 'vscode' in parent: return 'VS Code'
+    cmd = run(f"ps -o comm= -p $(ps -o ppid= -p {shell['pid']} 2>/dev/null) 2>/dev/null")
+    for kw, tag in [('Obsidian', 'Obsidian'), ('Terminal', 'Terminal'), ('iTerm', 'iTerm'), ('Code', 'VS Code')]:
+        if kw.lower() in cmd.lower(): return tag
+    return shell['name']
+
+def scan():
+    """扫描所有 Shell，返回行列表 [{tag, pid, var, port, alive, raw_val}, ...]"""
+    rows = []
+    shells = find_shells()
+    for sh in shells:
+        tag = label(sh)
+        envs = get_env(sh['pid'])
+        proxies = {k: v for k, v in envs.items() if 'proxy' in k.lower() or 'PROXY' in k}
+        if not proxies:
+            rows.append({'tag': tag, 'pid': sh['pid'], 'var': '(无纸条)', 'port': '-', 'alive': None, 'raw_val': ''})
+            continue
+        for k, v in proxies.items():
+            port = extract_port(v)
+            alive = check_port(port) if port else None
+            rows.append({'tag': tag, 'pid': sh['pid'], 'var': k, 'port': port or '-', 'alive': alive, 'raw_val': v})
+    return rows
+
+def main(stdscr):
+    curses.curs_set(0)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_RED)     # 死端口行
+    curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_GREEN)   # 活端口
+    curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_CYAN)    # 选中行
+    curses.init_pair(4, curses.COLOR_WHITE, curses.COLOR_BLACK)   # 标题栏
+    curses.init_pair(5, curses.COLOR_YELLOW, curses.COLOR_BLACK)  # 警告
+    curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_WHITE)   # 弹窗背景
+    curses.init_pair(7, curses.COLOR_GREEN, curses.COLOR_BLACK)   # 绿色文字
+    curses.init_pair(8, curses.COLOR_RED, curses.COLOR_BLACK)     # 红色文字
+    curses.init_pair(9, curses.COLOR_CYAN, curses.COLOR_BLACK)    # 青色文字
+
+    stdscr.timeout(250)
+    rows = scan()
+    cursor = 0
+    scroll = 0
+    show_detail = None  # 弹窗行索引
+
+    while True:
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+
+        # ── 标题栏 ──
+        title = " GhostWall · 鬼打墙 "
+        status_bar = f" [R]刷新  [↑↓]浏览  [Enter]详情  [Q]退出  [鼠标]点击 "
+        if w > len(title) + len(status_bar):
+            stdscr.addstr(0, 0, title, curses.color_pair(4) | curses.A_BOLD)
+            stdscr.addstr(0, w - len(status_bar), status_bar, curses.color_pair(4))
+            stdscr.chgat(0, 0, w, curses.color_pair(4))
+        else:
+            stdscr.addstr(0, 0, title[:w-1], curses.color_pair(4) | curses.A_BOLD)
+            stdscr.chgat(0, 0, w, curses.color_pair(4))
+
+        # ── 表头 ──
+        header = f" {'Shell':10s} {'PID':>7s}  {'变量':16s} {'端口':>6s}  {'状态'}"
+        stdscr.addstr(1, 0, header[:w-1], curses.A_BOLD)
+        stdscr.addstr(2, 0, "─" * (w-1))
+
+        # ── 表格行 ──
+        body_start = 3
+        body_end = h - 3
+        visible_rows = body_end - body_start
+
+        # 鼠标滚轮 / 边界
+        if cursor < scroll: scroll = cursor
+        if cursor >= scroll + visible_rows: scroll = max(0, cursor - visible_rows + 1)
+        if not rows: scroll = 0
+
+        # 绘制可见行
+        dead_count = 0
+        for i in range(scroll, min(len(rows), scroll + visible_rows)):
+            r = rows[i]
+            y = body_start + (i - scroll)
+            if y >= body_end: break
+
+            # 行颜色
+            if i == show_detail:
+                attr = curses.color_pair(3)
+            elif r['alive'] is False:
+                attr = curses.color_pair(1)
+                dead_count += 1
+            elif r['alive'] is True:
+                attr = curses.color_pair(2)
+            else:
+                attr = curses.A_NORMAL
+
+            # 光标指示器
+            prefix = "▸" if i == cursor else " "
+
+            # 构建行文本
+            shell_col = f"{r['tag']:10s}"
+            pid_col   = f"{r['pid']:>7s}"
+            var_col   = f"{r['var']:16s}"
+            port_col  = f"{r['port']:>6s}"
+
+            if r['alive'] is True:
+                status_col = "  🟢 活着"
+            elif r['alive'] is False:
+                status_col = "  🔴 已死"
+            else:
+                status_col = "  ⚪ 无端口"
+
+            line = f"{prefix}{shell_col} {pid_col}  {var_col} {port_col}  {status_col}"
+            stdscr.addstr(y, 0, line[:w-1], attr | curses.A_BOLD if i == cursor else attr)
+
+        # ── 底部状态栏 ──
+        footer_y = h - 2
+        if rows:
+            dead_info = f" {dead_count} 个鬼打墙" if dead_count else " 暂无鬼打墙 ✨"
+            total_info = f"共 {len(rows)} 条记录  "
+        else:
+            dead_info = " 扫描中..."
+            total_info = ""
+        footer = dead_info + " " * (w - len(dead_info) - len(total_info) - 1) + total_info
+        footer_color = curses.color_pair(1) if dead_count else curses.color_pair(7)
+        stdscr.addstr(footer_y, 0, footer[:w-1], footer_color | curses.A_BOLD)
+        hint = " 红色行 = 鬼打墙 · 纸条指向空房间 · unset 即可破除"
+        stdscr.addstr(footer_y + 1, 0, hint[:w-1], curses.color_pair(8))
+
+        # ── 弹窗：详情 ──
+        if show_detail is not None and show_detail < len(rows):
+            r = rows[show_detail]
+            popup_w = min(50, w - 4)
+            popup_h = 6
+            popup_y = max(2, (h - popup_h) // 2)
+            popup_x = (w - popup_w) // 2
+
+            # 背景
+            for py in range(popup_y, popup_y + popup_h):
+                stdscr.addstr(py, popup_x, " " * popup_w, curses.color_pair(6))
+
+            stdscr.addstr(popup_y, popup_x + 2, "👻 鬼打墙详情", curses.color_pair(1) | curses.A_BOLD)
+            stdscr.addstr(popup_y + 1, popup_x + 2, f"Shell: {r['tag']} (PID {r['pid']})")
+            stdscr.addstr(popup_y + 2, popup_x + 2, f"变量: {r['var']}")
+
+            if r['alive'] is False:
+                stdscr.addstr(popup_y + 3, popup_x + 2, f"端口 :{r['port']} — 已死 🔴", curses.color_pair(1))
+                fix_cmd = f"unset {r['var']}"
+                stdscr.addstr(popup_y + 4, popup_x + 2, f"修复: {fix_cmd}", curses.color_pair(7) | curses.A_BOLD)
+            elif r['alive'] is True:
+                stdscr.addstr(popup_y + 3, popup_x + 2, f"端口 :{r['port']} — 活着 🟢", curses.color_pair(7))
+                stdscr.addstr(popup_y + 4, popup_x + 2, "一切正常，无需处理", curses.A_DIM)
+            else:
+                stdscr.addstr(popup_y + 3, popup_x + 2, f"无端口，无需处理", curses.A_DIM)
+
+            stdscr.addstr(popup_y + popup_h - 1, popup_x + 2, "Enter/点击空白处 关闭", curses.A_DIM)
+
+        stdscr.refresh()
+
+        # ── 输入处理 ──
+        try:
+            key = stdscr.getch()
+        except:
+            key = -1
+
+        if key == ord('q') or key == ord('Q'):
+            break
+        elif key == ord('r') or key == ord('R'):
+            rows = scan()
+            cursor = 0
+            scroll = 0
+            show_detail = None
+        elif key == curses.KEY_UP and cursor > 0:
+            cursor -= 1
+            show_detail = None
+        elif key == curses.KEY_DOWN and cursor < len(rows) - 1:
+            cursor += 1
+            show_detail = None
+        elif key == curses.KEY_PPAGE:
+            cursor = max(0, cursor - visible_rows)
+            show_detail = None
+        elif key == curses.KEY_NPAGE:
+            cursor = min(len(rows) - 1, cursor + visible_rows)
+            show_detail = None
+        elif key == ord('\n') or key == curses.KEY_RIGHT:
+            if show_detail is not None:
+                show_detail = None
+            elif rows:
+                show_detail = cursor
+        elif key == curses.KEY_LEFT:
+            show_detail = None
+        elif key == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+                if bstate & curses.BUTTON1_PRESSED:
+                    if my == 0:
+                        # 标题栏点击 = 无操作
+                        pass
+                    elif my >= body_start and my < body_end:
+                        idx = scroll + (my - body_start)
+                        if 0 <= idx < len(rows):
+                            cursor = idx
+                            if show_detail == idx:
+                                show_detail = None
+                            elif rows[idx]['alive'] is not None:
+                                show_detail = idx
+                            else:
+                                show_detail = None
+                elif bstate & curses.BUTTON4_PRESSED:
+                    # 滚轮上
+                    cursor = max(0, cursor - 3)
+                    show_detail = None
+                elif bstate & (curses.BUTTON5_PRESSED | curses.REPORT_MOUSE_POSITION):
+                    # 忽略 REPORT_MOUSE_POSITION
+                    if bstate & curses.BUTTON5_PRESSED:
+                        cursor = min(len(rows) - 1, cursor + 3)
+                        show_detail = None
+            except:
+                pass
+
+def entry():
+    curses.wrapper(main)
+
+if __name__ == '__main__':
+    entry()
